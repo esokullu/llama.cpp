@@ -335,6 +335,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_layer = 6; // 1 layer per stack x 2 h-cycles x (2 l-cycles + 1) cache slots
     } else if (arch == LLM_ARCH_BAILINGMOE2_LOOP) {
         n_layer = 3;
+    } else if (arch == LLM_ARCH_BAILINGMOE3_LOOP) {
+        n_embd  = 128;
+        n_head  = 1;
+        n_ff    = 192;
+        n_layer = 8; // 3 prelude + 4 looped core + 1 coda
     } else if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         n_embd  = 128;
         n_head  = 4;
@@ -390,7 +395,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
 
     if (arch == LLM_ARCH_PLAMO2 || arch == LLM_ARCH_JAMBA || arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE ||
             arch == LLM_ARCH_GRANITE_HYBRID || arch == LLM_ARCH_LFM2 || arch == LLM_ARCH_LFM2MOE || arch == LLM_ARCH_LFM3 ||
-            arch == LLM_ARCH_KIMI_LINEAR || arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_KIMI_K3 || arch == LLM_ARCH_KIMI_K31 ||
+            arch == LLM_ARCH_KIMI_LINEAR || arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_BAILINGMOE3_LOOP || arch == LLM_ARCH_KIMI_K3 || arch == LLM_ARCH_KIMI_K31 ||
             arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_HY_V4_FLASH || arch == LLM_ARCH_RAON1_MINI
             ) {
         GGML_ASSERT(n_layer >= 2);
@@ -443,6 +448,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_BAILINGMOE3
+            || arch == LLM_ARCH_BAILINGMOE3_LOOP
             || arch == LLM_ARCH_KIMI_K3
             || arch == LLM_ARCH_KIMI_K31
             || arch == LLM_ARCH_RAON1_MINI
@@ -613,7 +619,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS, uint32_t(1));
     // mrope sections count rope pairs; Ling 3.0 VL files carry [t, h, w] sections
     // summing to n_rot / 2 (n_rot is 64 in this fixture)
-    if (arch == LLM_ARCH_BAILINGMOE3) {
+    if (arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_BAILINGMOE3_LOOP) {
         ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({8, 12, 12, 0}));
     } else if (arch == LLM_ARCH_HY_V4_FLASH) {
         // the published files carry the VL sections, so the text model runs the M-RoPE path
@@ -785,6 +791,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     if (arch == LLM_ARCH_BAILINGMOE2_LOOP) {
         ms.add_kv(LLM_KV_LOOP_START,     uint32_t(1));
         ms.add_kv(LLM_KV_LOOP_END,       uint32_t(2));
+        ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
+        ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
+    }
+
+    if (arch == LLM_ARCH_BAILINGMOE3_LOOP) {
+        const uint32_t loop_start = n_layer >= 8 ? 3u : 1u;
+        const uint32_t loop_end   = n_layer >= 8 ? 7u : 2u;
+        ms.add_kv(LLM_KV_LOOP_START,     loop_start);
+        ms.add_kv(LLM_KV_LOOP_END,       loop_end);
         ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
         ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
     }
@@ -1209,6 +1224,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_BAILINGMOE2:
         case LLM_ARCH_BAILINGMOE2_LOOP:
         case LLM_ARCH_BAILINGMOE3:
+        case LLM_ARCH_BAILINGMOE3_LOOP:
         case LLM_ARCH_DOTS1:
         case LLM_ARCH_AFMOE:
         case LLM_ARCH_BEAM:

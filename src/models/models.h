@@ -2294,6 +2294,19 @@ struct llama_model_bailingmoe3 : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
+    // the layers stored in the file
+    virtual int n_layer_phys() const { return hparams.n_layer(); }
+
+    // message controllers of the attention and ffn inputs of a looped layer (bailingmoe3_loop)
+    enum { LOOP_CTRL_ATTN, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
+
+    struct loop_layer {
+        ggml_tensor * msg_query = nullptr;
+        ggml_tensor * ctrl_down[LOOP_CTRL_COUNT]   = {};
+        ggml_tensor * ctrl_gain[LOOP_CTRL_COUNT]   = {};
+        ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
+    };
+
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
 
@@ -2301,10 +2314,55 @@ struct llama_model_bailingmoe3 : public llama_model_base {
         ggml_tensor * build_causal_conv1d(llm_graph_input_rs * inp_rs, ggml_tensor * conv_states_all, ggml_tensor * conv_state_all,
                                           int64_t qkv, ggml_tensor * x, ggml_tensor * proj_w, ggml_tensor * conv_w,
                                           int64_t d_conv, int64_t head_dim, int64_t n_head, int64_t n_seq_tokens, int64_t n_seqs, int il);
+
+    protected:
+        struct no_build {};
+        graph(const llm_graph_params & params, no_build) : llm_build_delta_net_base(params) {}
+
+        ggml_tensor * mix(ggml_tensor * key_stack, ggml_tensor * raw_stack_t, ggml_tensor * query, ggml_tensor ** out_weights = nullptr);
+        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
+        ggml_tensor * dbg_control = nullptr;
+        int dbg_ctrl_seen = 0;
+        // cache slot il of physical layer ip; messages [LOOP_CTRL_COUNT, n_embd, n_tokens] are mixed into its inputs
+        ggml_tensor * build_layer(
+                int il, int ip, ggml_tensor * inpL, ggml_tensor * inp_pos,
+                llm_graph_input_mem_hybrid_k * inp, ggml_tensor * inp_out_ids,
+                bool apply_out_ids, ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
     };
 
     struct graph_mtp : public llm_graph_context {
         graph_mtp(const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+// the cache slots after the physical layers repeat the core [core_start, core_end) for each later pass
+struct llama_model_bailingmoe3_loop : public llama_model_bailingmoe3 {
+    llama_model_bailingmoe3_loop(const struct llama_model_params & params) : llama_model_bailingmoe3(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    void post_arch_tensors(llama_model_loader & ml) override;
+
+    int n_layer_phys() const override { return n_phys; }
+    uint32_t graph_nodes_per_tensor() const override { return std::max<uint32_t>(32u, 16u * n_passes); }
+    int layer_phys(int il) const;
+
+    int      n_phys     = 0;
+    uint32_t core_start = 0;
+    uint32_t core_end   = 0;
+    uint32_t n_passes   = 0;
+    uint32_t gate_rank  = 0;
+
+    std::vector<loop_layer> loop_layers;
+
+    ggml_tensor * decision_query   = nullptr;
+    ggml_tensor * decision_query_b = nullptr;
+    ggml_tensor * decision_key     = nullptr;
+    ggml_tensor * decision_key_b   = nullptr;
+
+    struct graph : public llama_model_bailingmoe3::graph {
+        graph(const llm_graph_params & params);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

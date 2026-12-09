@@ -244,6 +244,7 @@ std::vector<std::string> server_model_output_modalities(common_decision_type dec
             out = {"decisions"};
             break;
         case COMMON_DECISION_TYPE_GRANITE_SWITCH:
+        case COMMON_DECISION_TYPE_LINGDT:
             out = {"text", "decisions"};
             break;
         default:

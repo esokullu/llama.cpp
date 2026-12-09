@@ -33,6 +33,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "BailingMoeV2ForCausalLM": "bailingmoe",
     "LoopedBailingMoeV2ForCausalLM": "bailingmoe",
     "BailingMoeV3ForCausalLM": "bailingmoe3",
+    "LoopedBailingMoeV3ForCausalLM": "bailingmoe3",
     "BailingMoeV3VLForConditionalGeneration": "bailingmoe3",
     "BambaForCausalLM": "granite",
     "BertForMaskedLM": "bert",

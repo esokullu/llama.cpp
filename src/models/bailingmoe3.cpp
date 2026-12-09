@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "models.h"
 #include "llama-memory-recurrent.h"
 
@@ -68,7 +69,10 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
     const int trunk_flags = nf.trunk;
     const int mtp_flags   = nf.mtp;
 
-    for (int il = 0; il < n_layer; ++il) {
+    const int n_phys = n_layer_phys();
+    GGML_UNUSED(n_layer);
+
+    for (int il = 0; il < n_phys; ++il) {
         auto & layer = layers[il];
 
         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", il), { n_embd }, trunk_flags);
@@ -119,7 +123,7 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
         }
     }
 
-    for (int il = n_layer; il < n_layer_all; ++il) {
+    for (int il = n_phys; il < n_phys + (int) hparams.n_layer_nextn; ++il) {
         auto & layer = layers[il];
         const int flags = mtp_flags;
 
@@ -194,17 +198,62 @@ ggml_tensor * llama_model_bailingmoe3::graph::build_causal_conv1d(
     return ggml_reshape_4d(ctx0, out, head_dim, n_head, n_seq_tokens, n_seqs);
 }
 
-llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
-    llm_build_delta_net_base(params) {
-    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
-    cb(inpL, "model.input_embed", -1);
+ggml_tensor * llama_model_bailingmoe3::graph::mix(
+        ggml_tensor * key_stack,
+        ggml_tensor * raw_stack_t,
+        ggml_tensor * query,
+        ggml_tensor ** out_weights) {
+    ggml_tensor * queries = n_tokens == 1 ? query :
+        ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
 
-    auto * inp = build_inp_mem_hybrid_k();
-    auto * inp_rs = inp->get_recr();
-    auto * inp_attn = inp->get_attn();
+    ggml_tensor * scores = ggml_mul_mat(ctx0, key_stack, queries);
+    scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(float(n_embd)), 0.0f);
 
-    ggml_tensor * inp_pos = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    if (out_weights != nullptr && *out_weights == nullptr) {
+        *out_weights = scores;
+    }
+
+    return ggml_mul_mat(ctx0, scores, raw_stack_t); // [LOOP_CTRL_COUNT, n_embd, n_tokens]
+}
+
+ggml_tensor * llama_model_bailingmoe3::graph::control(
+        ggml_tensor * cur,
+        ggml_tensor * message,
+        const loop_layer & loop,
+        int ctrl) {
+    ggml_tensor * gate = ggml_concat(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), ggml_reshape_3d(ctx0, message, n_embd, 1, n_tokens), 1);
+    gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
+    gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
+
+    ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
+    ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
+
+    ggml_tensor * out = ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
+    static const int dbg_ctrl_want = []() {
+        const char * idx_s = getenv("LINGLOOP_CTRL_INDEX");
+        return idx_s != nullptr ? atoi(idx_s) : -1;
+    }();
+    if (dbg_control == nullptr && dbg_ctrl_want >= 0) {
+        if (dbg_ctrl_seen++ == dbg_ctrl_want) {
+            dbg_control = out;
+        }
+    }
+    return out;
+}
+
+ggml_tensor * llama_model_bailingmoe3::graph::build_layer(
+        int il,
+        int ip,
+        ggml_tensor * inpL,
+        ggml_tensor * inp_pos,
+        llm_graph_input_mem_hybrid_k * inp,
+        ggml_tensor * inp_out_ids,
+        bool apply_out_ids,
+        ggml_tensor * messages,
+        const loop_layer * loop) {
+    GGML_ASSERT(!messages == !loop);
+
+    const auto & layer = model.layers[il];
 
     const int64_t n_head = hparams.n_head();
     const int64_t head_dim = hparams.n_embd_head_kda;
@@ -220,152 +269,178 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
     const int64_t kv_lora_rank = hparams.n_lora_kv;
     const float kq_scale = 1.0f / sqrtf((float) qk_head_dim);
 
-    GGML_ASSERT(n_seqs > 0);
+    auto message = [&](int ctrl) {
+        return ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, messages, 1, n_embd, n_tokens, messages->nb[1], messages->nb[2], ctrl*messages->nb[0])), n_embd, n_tokens);
+    };
+
+    ggml_tensor * inpSA = inpL;
+    ggml_tensor * cur;
+
+    ggml_tensor * attn_in = (messages && loop) ? control(inpL, message(LOOP_CTRL_ATTN), *loop, LOOP_CTRL_ATTN) : inpL;
+    cur = build_norm(attn_in, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+    cb(cur, "attn_norm", il);
+
+    if (hparams.is_recr(il)) {
+        auto * inp_rs = inp->get_recr();
+
+        const auto * mctx_cur = inp_rs->mctx;
+        ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
+        ggml_tensor * conv_state_all = build_rs(inp_rs, conv_states_all, conv_states_all->ne[0], n_seqs);
+
+        ggml_tensor * q = build_causal_conv1d(
+                inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv,
+                d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+        ggml_tensor * k = build_causal_conv1d(
+                inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv,
+                d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+        ggml_tensor * v = build_causal_conv1d(
+                inp_rs, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv,
+                d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+
+        ggml_tensor * gate = build_lora_mm(layer.ssm_f_a, cur);
+        gate = ggml_add(ctx0, gate, layer.ssm_dt_b);
+        gate = ggml_reshape_3d(ctx0, gate, head_dim, n_head, n_tokens);
+        ggml_tensor * a = ggml_reshape_3d(ctx0, layer.ssm_a, 1, n_head, 1);
+        gate = ggml_scale(ctx0, ggml_sigmoid(ctx0, ggml_mul(ctx0, gate, a)), hparams.kda_gate_lower_bound);
+        gate = ggml_reshape_4d(ctx0, gate, head_dim, n_head, n_seq_tokens, n_seqs);
+        cb(gate, "kda_gate", il);
+
+        ggml_tensor * beta = build_lora_mm(layer.ssm_beta, cur);
+        beta = ggml_sigmoid(ctx0, ggml_reshape_4d(ctx0, beta, 1, n_head, n_seq_tokens, n_seqs));
+
+        q = build_gdn_l2_norm(ctx0, q, hparams.f_norm_rms_eps);
+        k = build_gdn_l2_norm(ctx0, k, hparams.f_norm_rms_eps);
+
+        ggml_tensor * states_all = mctx_cur->get_s_l(il);
+        ggml_tensor * state = build_rs(inp_rs, states_all, hparams.n_embd_s(), n_seqs);
+        state = ggml_reshape_4d(ctx0, state, head_dim, head_dim, n_head, n_seqs);
+
+        ggml_tensor * out = build_recurrent_attn(
+                inp_rs, states_all, q, k, v, gate, beta, state, il);
+
+        ggml_tensor * out_gate = build_lora_mm(layer.ssm_g_a, cur);
+        out_gate = ggml_reshape_3d(ctx0, out_gate, head_dim, n_head, n_tokens);
+        out = ggml_reshape_3d(ctx0, out, head_dim, n_head, n_tokens);
+        out = build_norm(out, layer.ssm_o_norm, nullptr, LLM_NORM_RMS, il);
+        out = ggml_mul(ctx0, out, ggml_sigmoid(ctx0, out_gate));
+        cur = build_lora_mm(layer.wo, ggml_reshape_2d(ctx0, out, d_inner, n_tokens));
+        cb(cur, "kda_out", il);
+    } else {
+        ggml_tensor * attn_input = cur;
+        ggml_tensor * q_all;
+        if (layer.wq_a) {
+            q_all = build_lora_mm(layer.wq_a, cur);
+            cb(q_all, "q_a", il);
+            q_all = build_norm(q_all, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+            cb(q_all, "q_a_norm", il);
+            q_all = build_lora_mm(layer.wq_b, q_all);
+            cb(q_all, "q_b", il);
+        } else {
+            q_all = build_lora_mm(layer.wq, cur);
+        }
+        ggml_tensor * q_nope = ggml_view_3d(ctx0, q_all, qk_nope_head_dim, n_head, n_tokens,
+                ggml_row_size(q_all->type, qk_head_dim),
+                ggml_row_size(q_all->type, qk_head_dim) * n_head, 0);
+        ggml_tensor * q_pe = ggml_view_3d(ctx0, q_all, qk_rope_head_dim, n_head, n_tokens,
+                ggml_row_size(q_all->type, qk_head_dim),
+                ggml_row_size(q_all->type, qk_head_dim) * n_head,
+                ggml_row_size(q_all->type, qk_nope_head_dim));
+
+        ggml_tensor * kv_all = build_lora_mm(layer.wkv_a_mqa, cur);
+        ggml_tensor * kv = ggml_view_2d(ctx0, kv_all, kv_lora_rank, n_tokens,
+                ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim), 0);
+        ggml_tensor * k_pe = ggml_view_3d(ctx0, kv_all, qk_rope_head_dim, 1, n_tokens,
+                ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim),
+                ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim),
+                ggml_row_size(kv_all->type, kv_lora_rank));
+
+        q_pe = build_rope(q_pe, inp_pos, il);
+        k_pe = build_rope(k_pe, inp_pos, il);
+        kv = build_norm(kv, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
+
+        q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
+        q_nope = build_lora_mm(layer.wk_b, q_nope);
+        q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
+
+        ggml_tensor * q = ggml_concat(ctx0, q_nope, q_pe, 0);
+        kv = ggml_reshape_3d(ctx0, kv, kv_lora_rank, 1, n_tokens);
+        ggml_tensor * k = ggml_concat(ctx0, kv, k_pe, 0);
+
+        auto * inp_attn = inp->get_attn();
+        cur = build_attn(inp_attn, nullptr, nullptr,
+                q, k, kv, nullptr, nullptr, layer.wv_b, kq_scale, il);
+
+        ggml_tensor * attn_gate = build_lora_mm(layer.wqkv_gate, attn_input);
+        attn_gate = ggml_sigmoid(ctx0, ggml_reshape_3d(ctx0, attn_gate, 1, n_head, n_tokens));
+        cur = ggml_reshape_3d(ctx0, cur, v_head_dim, n_head, n_tokens);
+        cur = ggml_mul(ctx0, cur, attn_gate);
+        cur = build_lora_mm(layer.wo, ggml_reshape_2d(ctx0, cur, v_head_dim * n_head, n_tokens));
+        cb(cur, "mla_out", il);
+    }
+
+    if (apply_out_ids && inp_out_ids && crop_before_nextn(inp_out_ids)) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+    }
+
+    ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+
+    ggml_tensor * ffn_in = (messages && loop) ? control(ffn_inp, message(LOOP_CTRL_FFN), *loop, LOOP_CTRL_FFN) : ffn_inp;
+    cur = build_norm(ffn_in, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+
+    if ((uint32_t) ip < hparams.n_layer_dense_lead) {
+        cur = build_ffn(cur,
+                layer.ffn_up, nullptr,
+                layer.ffn_gate, nullptr,
+                layer.ffn_down, nullptr,
+                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+    } else {
+        ggml_tensor * moe = build_moe_ffn(cur,
+                layer.ffn_gate_inp,
+                layer.ffn_up_exps,
+                layer.ffn_gate_exps,
+                layer.ffn_down_exps,
+                layer.ffn_exp_probs_b,
+                n_expert, n_expert_used,
+                LLM_FFN_SILU,
+                hparams.expert_weights_norm,
+                hparams.expert_weights_scale,
+                (llama_expert_gating_func_type) hparams.expert_gating_func,
+                il);
+        ggml_tensor * shared = build_ffn(cur,
+                layer.ffn_up_shexp, nullptr,
+                layer.ffn_gate_shexp, nullptr,
+                layer.ffn_down_shexp, nullptr,
+                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cur = ggml_add(ctx0, moe, shared);
+    }
+
+    cur = ggml_add(ctx0, cur, ffn_inp);
+    cur = build_cvec(cur, il);
+    cb(cur, "l_out", il);
+
+    return cur;
+}
+
+llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+    llm_build_delta_net_base(params) {
+    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
+    cb(inpL, "model.input_embed", -1);
+
+    auto * inp = build_inp_mem_hybrid_k();
+
+    ggml_tensor * inp_pos = build_inp_pos();
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+
+    GGML_ASSERT(ubatch.n_seqs > 0);
     GGML_ASSERT(ubatch.equal_seqs());
-    GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
+    GGML_ASSERT(ubatch.n_tokens == ubatch.n_seq_tokens * ubatch.n_seqs);
 
-    for (int il = 0; il < n_layer; ++il) {
+    const int n_phys = static_cast<const llama_model_bailingmoe3 &>(model).n_layer_phys();
+
+    for (int il = 0; il < n_phys; ++il) {
         res->t_layer_inp[il] = inpL;
-
-        const auto & layer = model.layers[il];
-        ggml_tensor * inpSA = inpL;
-        ggml_tensor * cur = build_norm(inpL, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
-
-        if (hparams.is_recr(il)) {
-            const auto * mctx_cur = inp_rs->mctx;
-            ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
-            ggml_tensor * conv_state_all = build_rs(inp_rs, conv_states_all, conv_states_all->ne[0], n_seqs);
-
-            ggml_tensor * q = build_causal_conv1d(
-                    inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv,
-                    d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
-            ggml_tensor * k = build_causal_conv1d(
-                    inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv,
-                    d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
-            ggml_tensor * v = build_causal_conv1d(
-                    inp_rs, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv,
-                    d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
-
-            ggml_tensor * gate = build_lora_mm(layer.ssm_f_a, cur);
-            gate = ggml_add(ctx0, gate, layer.ssm_dt_b);
-            gate = ggml_reshape_3d(ctx0, gate, head_dim, n_head, n_tokens);
-            ggml_tensor * a = ggml_reshape_3d(ctx0, layer.ssm_a, 1, n_head, 1);
-            gate = ggml_scale(ctx0, ggml_sigmoid(ctx0, ggml_mul(ctx0, gate, a)), hparams.kda_gate_lower_bound);
-            gate = ggml_reshape_4d(ctx0, gate, head_dim, n_head, n_seq_tokens, n_seqs);
-            cb(gate, "kda_gate", il);
-
-            ggml_tensor * beta = build_lora_mm(layer.ssm_beta, cur);
-            beta = ggml_sigmoid(ctx0, ggml_reshape_4d(ctx0, beta, 1, n_head, n_seq_tokens, n_seqs));
-
-            q = build_gdn_l2_norm(ctx0, q, hparams.f_norm_rms_eps);
-            k = build_gdn_l2_norm(ctx0, k, hparams.f_norm_rms_eps);
-
-            ggml_tensor * states_all = mctx_cur->get_s_l(il);
-            ggml_tensor * state = build_rs(inp_rs, states_all, hparams.n_embd_s(), n_seqs);
-            state = ggml_reshape_4d(ctx0, state, head_dim, head_dim, n_head, n_seqs);
-
-            ggml_tensor * out = build_recurrent_attn(
-                    inp_rs, states_all, q, k, v, gate, beta, state, il);
-
-            ggml_tensor * out_gate = build_lora_mm(layer.ssm_g_a, cur);
-            out_gate = ggml_reshape_3d(ctx0, out_gate, head_dim, n_head, n_tokens);
-            out = ggml_reshape_3d(ctx0, out, head_dim, n_head, n_tokens);
-            out = build_norm(out, layer.ssm_o_norm, nullptr, LLM_NORM_RMS, il);
-            out = ggml_mul(ctx0, out, ggml_sigmoid(ctx0, out_gate));
-            cur = build_lora_mm(layer.wo, ggml_reshape_2d(ctx0, out, d_inner, n_tokens));
-            cb(cur, "kda_out", il);
-        } else {
-            ggml_tensor * attn_input = cur;
-            ggml_tensor * q_all;
-            if (layer.wq_a) {
-                q_all = build_lora_mm(layer.wq_a, cur);
-                cb(q_all, "q_a", il);
-                q_all = build_norm(q_all, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
-                cb(q_all, "q_a_norm", il);
-                q_all = build_lora_mm(layer.wq_b, q_all);
-                cb(q_all, "q_b", il);
-            } else {
-                q_all = build_lora_mm(layer.wq, cur);
-            }
-            ggml_tensor * q_nope = ggml_view_3d(ctx0, q_all, qk_nope_head_dim, n_head, n_tokens,
-                    ggml_row_size(q_all->type, qk_head_dim),
-                    ggml_row_size(q_all->type, qk_head_dim) * n_head, 0);
-            ggml_tensor * q_pe = ggml_view_3d(ctx0, q_all, qk_rope_head_dim, n_head, n_tokens,
-                    ggml_row_size(q_all->type, qk_head_dim),
-                    ggml_row_size(q_all->type, qk_head_dim) * n_head,
-                    ggml_row_size(q_all->type, qk_nope_head_dim));
-
-            ggml_tensor * kv_all = build_lora_mm(layer.wkv_a_mqa, cur);
-            ggml_tensor * kv = ggml_view_2d(ctx0, kv_all, kv_lora_rank, n_tokens,
-                    ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim), 0);
-            ggml_tensor * k_pe = ggml_view_3d(ctx0, kv_all, qk_rope_head_dim, 1, n_tokens,
-                    ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim),
-                    ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim),
-                    ggml_row_size(kv_all->type, kv_lora_rank));
-
-            q_pe = build_rope(q_pe, inp_pos, il);
-            k_pe = build_rope(k_pe, inp_pos, il);
-            kv = build_norm(kv, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
-
-            q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
-            q_nope = build_lora_mm(layer.wk_b, q_nope);
-            q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
-
-            ggml_tensor * q = ggml_concat(ctx0, q_nope, q_pe, 0);
-            kv = ggml_reshape_3d(ctx0, kv, kv_lora_rank, 1, n_tokens);
-            ggml_tensor * k = ggml_concat(ctx0, kv, k_pe, 0);
-
-            cur = build_attn(inp_attn, nullptr, nullptr,
-                    q, k, kv, nullptr, nullptr, layer.wv_b, kq_scale, il);
-
-            ggml_tensor * attn_gate = build_lora_mm(layer.wqkv_gate, attn_input);
-            attn_gate = ggml_sigmoid(ctx0, ggml_reshape_3d(ctx0, attn_gate, 1, n_head, n_tokens));
-            cur = ggml_reshape_3d(ctx0, cur, v_head_dim, n_head, n_tokens);
-            cur = ggml_mul(ctx0, cur, attn_gate);
-            cur = build_lora_mm(layer.wo, ggml_reshape_2d(ctx0, cur, v_head_dim * n_head, n_tokens));
-            cb(cur, "mla_out", il);
-        }
-
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
-            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
-            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
-        }
-
-        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cur = build_norm(ffn_inp, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
-
-        if ((uint32_t) il < hparams.n_layer_dense_lead) {
-            cur = build_ffn(cur,
-                    layer.ffn_up, nullptr,
-                    layer.ffn_gate, nullptr,
-                    layer.ffn_down, nullptr,
-                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-        } else {
-            ggml_tensor * moe = build_moe_ffn(cur,
-                    layer.ffn_gate_inp,
-                    layer.ffn_up_exps,
-                    layer.ffn_gate_exps,
-                    layer.ffn_down_exps,
-                    layer.ffn_exp_probs_b,
-                    n_expert, n_expert_used,
-                    LLM_FFN_SILU,
-                    hparams.expert_weights_norm,
-                    hparams.expert_weights_scale,
-                    (llama_expert_gating_func_type) hparams.expert_gating_func,
-                    il);
-            ggml_tensor * shared = build_ffn(cur,
-                    layer.ffn_up_shexp, nullptr,
-                    layer.ffn_gate_shexp, nullptr,
-                    layer.ffn_down_shexp, nullptr,
-                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-            cur = ggml_add(ctx0, moe, shared);
-        }
-
-        cur = ggml_add(ctx0, cur, ffn_inp);
-        cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
-        inpL = cur;
+        inpL = build_layer(il, il, inpL, inp_pos, inp, inp_out_ids, il == n_phys - 1);
     }
 
     ggml_tensor * cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);

@@ -162,6 +162,9 @@ void server_decision_context::init(const llama_model * model) {
         noul_criteria_order = true;
         strict_payload      = true;
         canonical_legend    = true;
+    } else if (model_type == COMMON_DECISION_TYPE_LINGDT) {
+        n_options_max   = 255;
+        noul_true_first = true;
     } else if (model_type == COMMON_DECISION_TYPE_LFM2_D1 || model_type == COMMON_DECISION_TYPE_LFM3_D1 || model_type == COMMON_DECISION_TYPE_LFM3_D1_OMNI) {
         n_options_max   = 255;
         noul_true_first = true;
@@ -1197,7 +1200,7 @@ void server_decision_context::fill_task(
         const mtmd_helper_init_opt & init_opt,
         server_task & task) const {
     // each question has its own prompt, with the spans that the head reads
-    if (type == COMMON_DECISION_TYPE_VLLM_DECISION2) {
+    if (type == COMMON_DECISION_TYPE_VLLM_DECISION2 || type == COMMON_DECISION_TYPE_LINGDT) {
         fill_task_joint(state, { question }, files, mctx, init_opt, task);
         return;
     }

@@ -46,6 +46,7 @@ struct server_decision_context {
             case COMMON_DECISION_TYPE_NIMBLE:
             case COMMON_DECISION_TYPE_PPLX_DECIDER:
             case COMMON_DECISION_TYPE_VLLM_DECISION2:
+            case COMMON_DECISION_TYPE_LINGDT:
             case COMMON_DECISION_TYPE_LFM2_D1:
             case COMMON_DECISION_TYPE_H2O_LIGHTNING:
                 return true;
@@ -76,6 +77,7 @@ struct server_decision_context {
             case COMMON_DECISION_TYPE_MINICPM_OCR_JEV:
             case COMMON_DECISION_TYPE_LFM3_D1:
             case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
+            case COMMON_DECISION_TYPE_LINGDT:
                 return true;
             default:
                 return false;
